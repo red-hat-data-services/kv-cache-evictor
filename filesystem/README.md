@@ -100,6 +100,14 @@ When `STORAGE_EVENTS_ENDPOINT` is set, the service opens a ZMQ PUB socket and pu
 The topic is `kv@SHARED_STORAGE@<model-name>`. The model name is read from the model's `config.json` file.
 If that metadata cannot be read after retries, the service continues deleting files but disables event publishing.
 
+ZMQ `tcp://` event publishing is not encrypted or authenticated. It is disabled
+by default. In standalone mode, set `events.networkPolicy.enabled` and list the
+subscriber pods in `events.networkPolicy.from`. Kubernetes combines the ingress
+allowed by every NetworkPolicy that selects the evictor Pod, so check all
+matching policies. A NetworkPolicy does not encrypt traffic; use service-mesh
+mTLS or a TLS proxy when the cluster network is not trusted. In sidecar mode,
+bind the publisher to loopback when the subscriber is in the same Pod.
+
 ## Development
 
 Run the complete local validation set from the repository root:

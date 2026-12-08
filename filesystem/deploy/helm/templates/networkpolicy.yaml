@@ -1,0 +1,20 @@
+{{- if and (eq .Values.mode "standalone") .Values.events.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kv-cache-evictor.eventsServiceName" . }}
+  labels:
+    {{- include "kv-cache-evictor.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "kv-cache-evictor.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- toYaml .Values.events.networkPolicy.from | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.events.service.port }}
+{{- end }}
