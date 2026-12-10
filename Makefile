@@ -41,7 +41,8 @@ chart-lint: ## Lint the Helm chart
 chart-render: ## Render the Helm chart in both modes
 	$(HELM) template kv-cache-evictor $(MODULE_DIR)/deploy/helm \
 		--namespace llm-d-cache --set-string events.endpoint=tcp://*:5570 \
-		--set events.service.enabled=true >/dev/null
+		--set events.service.enabled=true --set events.networkPolicy.enabled=true \
+		--set-json 'events.networkPolicy.from=[{"podSelector":{"matchLabels":{"app":"router"}}}]' >/dev/null
 	$(HELM) template kv-cache-evictor $(MODULE_DIR)/deploy/helm \
 		--namespace llm-d-cache --set mode=sidecar \
 		--set sidecar.volumeName=cache-storage >/dev/null

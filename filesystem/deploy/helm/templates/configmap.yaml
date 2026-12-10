@@ -13,15 +13,21 @@
 {{- if and (eq .Values.mode "sidecar") .Values.events.service.enabled }}
 {{- fail "events.service.enabled is only supported in standalone mode" }}
 {{- end }}
-{{- if and (eq .Values.mode "standalone") .Values.events.service.enabled }}
+{{- if and .Values.events.networkPolicy.enabled (ne .Values.mode "standalone") }}
+{{- fail "events.networkPolicy.enabled is only supported in standalone mode" }}
+{{- end }}
+{{- if and .Values.events.networkPolicy.enabled (empty .Values.events.networkPolicy.from) }}
+{{- fail "events.networkPolicy.from must contain at least one peer when events.networkPolicy.enabled is true" }}
+{{- end }}
+{{- if and (eq .Values.mode "standalone") (or .Values.events.service.enabled .Values.events.networkPolicy.enabled) }}
 {{- if not .Values.events.endpoint }}
-{{- fail "events.endpoint is required when events.service.enabled is true" }}
+{{- fail "events.endpoint is required when the event Service or NetworkPolicy is enabled" }}
 {{- end }}
 {{- if not (regexMatch "^tcp://[^:]+:[0-9]+$" .Values.events.endpoint) }}
-{{- fail "events.endpoint must be a TCP endpoint such as tcp://*:5570 when events.service.enabled is true" }}
+{{- fail "events.endpoint must be a TCP endpoint such as tcp://*:5570 when the event Service or NetworkPolicy is enabled" }}
 {{- end }}
 {{- if ne (int .Values.events.service.port) (int (regexFind "[0-9]+$" .Values.events.endpoint)) }}
-{{- fail "events.service.port must match the port in events.endpoint" }}
+{{- fail "events.service.port must match the port in events.endpoint when the event Service or NetworkPolicy is enabled" }}
 {{- end }}
 {{- end }}
 apiVersion: v1

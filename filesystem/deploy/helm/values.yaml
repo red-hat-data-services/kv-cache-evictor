@@ -83,7 +83,7 @@ settings:
 events:
   # STORAGE_EVENTS_ENDPOINT. Empty disables event publishing. For network
   # publishing inside Kubernetes, use a ZMQ TCP endpoint such as
-  # tcp://*:5570.
+  # tcp://*:5570. ZMQ TCP is not encrypted or authenticated.
   endpoint: ""
 
   service:
@@ -92,7 +92,25 @@ events:
     # mode, expose the port through the vLLM Pod instead.
     enabled: false
     type: ClusterIP
+    # Shared by the Service and NetworkPolicy; must match events.endpoint.
     port: 5570
+
+  # Adds an ingress rule for pods that may connect to the standalone event
+  # publisher. Kubernetes combines the ingress allowed by every NetworkPolicy
+  # that selects the evictor Pod, so check all matching policies. This rule does
+  # not encrypt the ZMQ TCP stream. Requires a network plugin that enforces
+  # NetworkPolicy. At least one peer is required when enabled.
+  networkPolicy:
+    enabled: false
+    # Example:
+    # from:
+    #   - namespaceSelector:
+    #       matchLabels:
+    #         kubernetes.io/metadata.name: inference
+    #     podSelector:
+    #       matchLabels:
+    #         app.kubernetes.io/name: my-router-epp
+    from: []
 
 # securityContext for the evictor container.
 containerSecurityContext:
