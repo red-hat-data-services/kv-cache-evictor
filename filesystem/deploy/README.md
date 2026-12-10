@@ -168,6 +168,32 @@ To publish storage events, add these flags to the install command:
 --set events.service.port=5570
 ```
 
+The ZMQ `tcp://` stream is not encrypted or authenticated. For standalone mode,
+add an ingress rule for subscriber pods with a values file:
+
+```yaml
+events:
+  endpoint: tcp://*:5570
+  service:
+    enabled: true
+    port: 5570
+  networkPolicy:
+    enabled: true
+    from:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: inference
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: my-router-epp
+```
+
+The cluster network plugin must enforce NetworkPolicy. Kubernetes combines the
+ingress allowed by every NetworkPolicy that selects the evictor Pod, so check
+all matching policies. This rule does not encrypt traffic; use service-mesh mTLS
+or a TLS proxy when the cluster network is not trusted. Replace the example
+namespace and Router label with the labels used by your deployment.
+
 ### Sidecar
 
 #### You provide
@@ -243,6 +269,8 @@ annotations:
 To publish storage events in sidecar mode, set `events.endpoint` when you
 install the chart and expose port `5570` through the vLLM Pod and Service.
 The Helm chart does not create the Service in sidecar mode.
+When the subscriber runs in the same Pod, prefer a loopback endpoint such as
+`tcp://127.0.0.1:5570` and do not expose it through a Service.
 
 ## Scheduling and permissions
 
