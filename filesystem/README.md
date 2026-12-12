@@ -26,7 +26,9 @@ filesystem/
     ├── disk/              Linux filesystem usage
     ├── events/            ZMQ storage-event publishing
     ├── filemeta/          File and directory metadata
-    └── pending/           Paths waiting for deletion
+    ├── pending/           Paths waiting for deletion
+    ├── service/           Worker startup and shutdown orchestration
+    └── tmpfiles/          Stale temporary-file recognition and cleanup
 ```
 
 ## Cache layout
@@ -44,55 +46,54 @@ The default is 3.
 
 Files whose access time is newer than `FILE_ACCESS_TIME_THRESHOLD_MINUTES` are protected from deletion.
 
-## Run locally
-
-Run these commands from the repository root:
-
-```sh
-make build
-./filesystem/bin/pvc-evictor
-```
-
-The default mount path is `/kv-cache`, and the default cache root is `/kv-cache/kv/model-cache/models`. Override settings with command-line flags or environment variables. Environment variables take precedence over flags.
-
-For example:
-
-```sh
-PVC_MOUNT_PATH=/mnt/kv-cache \
-CACHE_DIRECTORY=models \
-CLEANUP_THRESHOLD=85 \
-TARGET_THRESHOLD=70 \
-./filesystem/bin/pvc-evictor
-```
-
-The service waits up to 60 seconds for the mount path and up to 5 minutes for the cache root.
-It exits if either path does not appear.
-
 ## Settings
 
 | Environment variable | Flag | Default | Purpose |
 | --- | --- | ---: | --- |
-| `PVC_MOUNT_PATH` | `--pvc-mount-path` | `/kv-cache` | Mounted filesystem path |
-| `CACHE_DIRECTORY` | `--cache-directory` | `kv/model-cache/models` | Relative cache path below the mount |
-| `CLEANUP_THRESHOLD` | `--cleanup-threshold` | `85` | Usage percentage that starts deletion |
-| `TARGET_THRESHOLD` | `--target-threshold` | `70` | Usage percentage that stops deletion |
-| `DRY_RUN` | `--dry-run` | `false` | Keep files and log deletion batches |
+| `PVC_MOUNT_PATH` | `--pvc-mount-path` | `/kv-cache` | Filesystem path that contains the PVC |
+| `CACHE_DIRECTORY` | `--cache-directory` | `kv/model-cache/models` | Cache root below `PVC_MOUNT_PATH` |
+| `CLEANUP_THRESHOLD` | `--cleanup-threshold` | `85.0` | Mounted-filesystem usage percentage that starts cold-block deletion |
+| `TARGET_THRESHOLD` | `--target-threshold` | `70.0` | Mounted-filesystem usage percentage that stops cold-block deletion |
+| `DRY_RUN` | `--dry-run` | `false` | Log deletions without removing files |
 | `LOG_LEVEL` | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
 | `NUM_CRAWLER_PROCESSES` | `--num-crawler-processes` | `8` | Crawler workers; must be a power of two from 1 to 16 |
-| `LOGGER_INTERVAL_SECONDS` | `--logger-interval-seconds` | `0.5` | Filesystem usage check interval |
-| `FILE_QUEUE_MAXSIZE` | `--file-queue-max-size` | `10000` | Maximum queued file paths |
-| `FILE_QUEUE_MIN_SIZE` | `--file-queue-min-size` | `1000` | Queue depth maintained while deletion is off |
-| `DELETION_BATCH_SIZE` | `--deletion-batch-size` | `100` | Files handled per deletion batch |
-| `DELETION_MAX_FILES_PER_SECOND` | `--deletion-max-files-per-second` | `0` | Deletion rate; zero means unlimited |
-| `FILE_ACCESS_TIME_THRESHOLD_MINUTES` | `--file-access-time-threshold-minutes` | `60` | Minimum file age before deletion |
-| `HEX_BUCKET_LEN` | `--hex-bucket-len` | `3` | First hex-bucket name length |
-| `ENABLE_DIR_CLEANUP` | `--enable-dir-cleanup` | `true` | Remove empty cache directories |
-| `DIR_CLEANUP_TTL_SECONDS` | `--dir-cleanup-ttl-seconds` | `120` | Quiet period before directory cleanup |
+| `LOGGER_INTERVAL_SECONDS` | `--logger-interval-seconds` | `0.5` | Filesystem usage check interval; decimal seconds are allowed |
+| `FILE_QUEUE_MAXSIZE` | `--file-queue-max-size` | `10000` | Maximum file-path queue capacity while deletion is on |
+| `FILE_QUEUE_MIN_SIZE` | `--file-queue-min-size` | `1000` | File-path queue depth maintained while deletion is off |
+| `DELETION_BATCH_SIZE` | `--deletion-batch-size` | `100` | Files handled per cold-block or temporary-file deletion batch |
+| `DELETION_MAX_FILES_PER_SECOND` | `--deletion-max-files-per-second` | `0.0` | Maximum combined cold-block and temporary-file deletion rate; zero means unlimited |
+| `FILE_ACCESS_TIME_THRESHOLD_MINUTES` | `--file-access-time-threshold-minutes` | `60.0` | Minimum access age for cold `.bin` deletion; decimal minutes are allowed |
+| `HEX_BUCKET_LEN` | `--hex-bucket-len` | `3` | First hex-bucket directory name length |
+| `ENABLE_DIR_CLEANUP` | `--enable-dir-cleanup` | `true` | Remove eligible empty cache directories |
+| `DIR_CLEANUP_TTL_SECONDS` | `--dir-cleanup-ttl-seconds` | `120.0` | Empty-directory quiet period; decimal seconds are allowed |
+| `ENABLE_TMP_CLEANUP` | `--enable-tmp-cleanup` | `false` | Remove stale `<block-hash>.bin_<random-or-uuid>.tmp`, `.o_direct_probe_<random>.tmp`, `.xattr_probe_<random>.tmp`, and `.gds_probe_<uuid>.tmp` files |
+| `TMP_FILE_MIN_AGE_MINUTES` | `--tmp-file-min-age-minutes` | `1440.0` | Minimum temporary-file mtime age; 1440 minutes is 24 hours, and decimal minutes are allowed |
 | `LOG_FILE_PATH` | `--log-file-path` | empty | Additional append-only log file |
 | `STORAGE_EVENTS_ENDPOINT` | `--storage-events-endpoint` | empty | ZMQ endpoint for `BlockRemoved` events |
 
 `TARGET_THRESHOLD` must be lower than `CLEANUP_THRESHOLD`. The cache directory must be a relative path below `PVC_MOUNT_PATH`.
 `CLEANUP_THRESHOLD` and `TARGET_THRESHOLD` are percentages of the mounted filesystem’s usable capacity, not of `PVC.spec.resources.requests.storage`.
+`FILE_QUEUE_MAXSIZE` keeps the upstream environment-variable name for compatibility; its flag is `--file-queue-max-size`.
+
+Time settings accept decimal values. For example, `TMP_FILE_MIN_AGE_MINUTES=0.5` means 30 seconds.
+`TMP_FILE_MIN_AGE_MINUTES=0` and negative values are invalid when cleanup is enabled because a newly created temporary file would be eligible immediately.
+The positive age is the safety margin; mtime age still cannot prove that a writer is gone.
+
+The service uses two filesystem timestamps:
+
+- `atime`: last access time. Cold `.bin` cleanup protects files accessed within `FILE_ACCESS_TIME_THRESHOLD_MINUTES`.
+- `mtime`: last modification time. Temporary-file cleanup removes files whose last write is at least `TMP_FILE_MIN_AGE_MINUTES` old.
+
+The service does not use `ctime`.
+
+When `ENABLE_TMP_CLEANUP` is enabled, the service removes only stale
+- `<block-hash>.bin_<random>.tmp`
+- `<block-hash>.bin_<uuid>.tmp`
+- `.o_direct_probe_<random>.tmp`
+- `.xattr_probe_<random>.tmp`
+- `.gds_probe_<uuid>.tmp` regular files. Cleanup uses file mtime, runs without disk pressure,
+honors `DRY_RUN`, and does not publish `BlockRemoved` events for temporary files.
+Probe files are handled by one crawler to avoid races.
 
 ## Storage events
 
@@ -109,6 +110,68 @@ mTLS or a TLS proxy when the cluster network is not trusted. In sidecar mode,
 bind the publisher to loopback when the subscriber is in the same Pod.
 
 ## Development
+
+### Run locally
+
+Run these commands from the repository root:
+
+```sh
+make build
+./filesystem/bin/pvc-evictor
+```
+
+The default mount path is `/kv-cache`, and the default cache root is `/kv-cache/kv/model-cache/models`. Override settings with command-line flags or environment variables. Environment variables take precedence over flags.
+
+#### Example 1: Cold `.bin` cleanup
+
+This is the main evictor flow. Deletion starts when mounted-filesystem usage reaches `CLEANUP_THRESHOLD`, and stops when usage falls to `TARGET_THRESHOLD`. Final `.bin` files newer than `FILE_ACCESS_TIME_THRESHOLD_MINUTES` are protected.
+
+```sh
+PVC_MOUNT_PATH=/mnt/kv-cache \
+CACHE_DIRECTORY=models \
+CLEANUP_THRESHOLD=85.0 \
+TARGET_THRESHOLD=70.0 \
+FILE_ACCESS_TIME_THRESHOLD_MINUTES=60.0 \
+./filesystem/bin/pvc-evictor
+```
+
+#### Example 2: Enable stale temporary-file cleanup
+
+Temporary-file cleanup is opt-in and independent of disk pressure. It uses file `mtime`, not access time. Start with `DRY_RUN=true` to check which files would be removed.
+
+```sh
+PVC_MOUNT_PATH=/mnt/kv-cache \
+CACHE_DIRECTORY=models \
+ENABLE_TMP_CLEANUP=true \
+TMP_FILE_MIN_AGE_MINUTES=1440.0 \
+DRY_RUN=true \
+./filesystem/bin/pvc-evictor
+```
+
+`DRY_RUN=true` logs eligible files without removing them. After checking the reported files, either remove `DRY_RUN=true` or set it to `false`; `false` is the default.
+
+#### Example 3: Debug a dry run
+
+`LOG_LEVEL=DEBUG` shows internal crawler counters such as `queueSize`, `skippedHot`, `statErrors`, and per-file temporary-file dry-run decisions. A smaller worker count, batch size, and deletion rate make local testing easier to observe.
+
+```sh
+PVC_MOUNT_PATH=/mnt/kv-cache \
+CACHE_DIRECTORY=models \
+LOG_LEVEL=DEBUG \
+ENABLE_TMP_CLEANUP=true \
+TMP_FILE_MIN_AGE_MINUTES=60.0 \
+DRY_RUN=true \
+LOGGER_INTERVAL_SECONDS=1.0 \
+NUM_CRAWLER_PROCESSES=2 \
+DELETION_BATCH_SIZE=10 \
+DELETION_MAX_FILES_PER_SECOND=10.0 \
+./filesystem/bin/pvc-evictor
+```
+
+The service waits up to 60 seconds for the mount path and up to 5 minutes for the cache root.
+It exits if either path does not appear.
+
+### Validation
 
 Run the complete local validation set from the repository root:
 

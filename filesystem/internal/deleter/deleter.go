@@ -36,18 +36,31 @@ type Deleter struct {
 	cachePath    string
 	publisher    EventPublisher
 	modelNames   sync.Map
-	pacer        *deletionPacer
+	limiter      *DeletionLimiter
 	pendingPaths *pending.Paths
 	filesDeleted atomic.Uint64
 	bytesFreed   atomic.Int64
 }
 
 func New(cfg *config.Config, publisher EventPublisher, pendingPaths *pending.Paths) *Deleter {
+	return NewWithLimiter(cfg, publisher, pendingPaths, nil)
+}
+
+// NewWithLimiter returns a deleter that shares limiter with other deletion paths.
+func NewWithLimiter(
+	cfg *config.Config,
+	publisher EventPublisher,
+	pendingPaths *pending.Paths,
+	limiter *DeletionLimiter,
+) *Deleter {
+	if limiter == nil {
+		limiter = NewDeletionLimiter(cfg.DeletionMaxFilesPerSecond)
+	}
 	return &Deleter{
 		cfg:          cfg,
 		cachePath:    filepath.Join(cfg.PVCMountPath, cfg.CacheDirectory),
 		publisher:    publisher,
-		pacer:        newDeletionPacer(cfg.DeletionMaxFilesPerSecond),
+		limiter:      limiter,
 		pendingPaths: pendingPaths,
 	}
 }
@@ -158,7 +171,7 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 	for _, path := range batch {
 		// On shutdown, stop deleting but still report the files already
 		// deleted in this batch below. Otherwise their BlockRemoved events are lost.
-		if err := d.pacer.acquire(ctx); err != nil {
+		if err := d.limiter.acquire(ctx); err != nil {
 			break
 		}
 		info, err := filemeta.Stat(path)
@@ -231,19 +244,115 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 	d.bytesFreed.Add(bytesFreed)
 }
 
+type TemporaryFileStats struct {
+	Deleted       int
+	SkippedRecent int
+	Errors        int
+}
+
+// DeleteTemporaryFiles removes only paths already recognized as vLLM temporary
+// files. It uses mtime, never publishes BlockRemoved events, and does not use
+// the cache-block access-time threshold.
+func (d *Deleter) DeleteTemporaryFiles(
+	ctx context.Context,
+	paths []string,
+	folderQueue chan<- string,
+	logger *slog.Logger,
+) TemporaryFileStats {
+	var stats TemporaryFileStats
+	minAge := time.Duration(d.cfg.TmpFileMinAgeMinutes * float64(time.Minute))
+	if len(paths) == 0 || minAge <= 0 {
+		return stats
+	}
+	batchSize := d.cfg.DeletionBatchSize
+	if batchSize < 1 {
+		batchSize = 1
+	}
+	isEligible := func(path string) bool {
+		info, err := os.Lstat(path)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				stats.Errors++
+				logger.Warn("Cannot stat temporary file", slog.String("path", path), slog.Any("error", err))
+			}
+			return false
+		}
+		if !info.Mode().IsRegular() || time.Since(info.ModTime()) < minAge {
+			if info.Mode().IsRegular() {
+				stats.SkippedRecent++
+			}
+			return false
+		}
+		return true
+	}
+
+	for start := 0; start < len(paths); start += batchSize {
+		end := min(start+batchSize, len(paths))
+		for _, path := range paths[start:end] {
+			if ctx.Err() != nil {
+				return stats
+			}
+			if !isEligible(path) {
+				continue
+			}
+			if d.cfg.DryRun {
+				stats.Deleted++
+				logger.Debug("Dry-run temporary file deletion", slog.String("path", path))
+				continue
+			}
+			if err := d.limiter.acquire(ctx); err != nil {
+				return stats
+			}
+			if !isEligible(path) {
+				continue
+			}
+
+			parent := ""
+			var parentModTime time.Time
+			if folderQueue != nil {
+				parent = filepath.Dir(path)
+				if parent != d.cachePath && d.cfg.DirCleanupTTL > 0 {
+					parentModTime = filemeta.DirModTime(parent)
+				}
+			}
+			if err := os.Remove(path); err != nil {
+				if !os.IsNotExist(err) {
+					stats.Errors++
+					logger.Warn("Cannot delete temporary file", slog.String("path", path), slog.Any("error", err))
+				}
+				continue
+			}
+			stats.Deleted++
+			logger.Debug("Deleted stale temporary file", slog.String("path", path))
+			if folderQueue != nil && parent != d.cachePath &&
+				filemeta.DirCleanupDue(parentModTime, time.Now(), d.cfg.DirCleanupTTL) {
+				select {
+				case folderQueue <- parent:
+				default:
+				case <-ctx.Done():
+				}
+			}
+		}
+	}
+	return stats
+}
+
 func (d *Deleter) releasePaths(paths []string) {
 	for _, path := range paths {
 		d.pendingPaths.Remove(path)
 	}
 }
 
-type deletionPacer struct {
+// DeletionLimiter applies one deletion rate across all users that share it.
+type DeletionLimiter struct {
+	mu       sync.Mutex
 	interval time.Duration
 	nextSlot time.Time
 }
 
-func newDeletionPacer(maxFilesPerSecond float64) *deletionPacer {
-	return &deletionPacer{interval: intervalForRate(maxFilesPerSecond)}
+// NewDeletionLimiter returns a limiter for the configured maximum deletion rate.
+func NewDeletionLimiter(maxFilesPerSecond float64) *DeletionLimiter {
+	return &DeletionLimiter{interval: intervalForRate(maxFilesPerSecond)}
 }
 
 // intervalForRate returns the delay between two deletions. A rate of 0 (or
@@ -262,7 +371,7 @@ func intervalForRate(maxFilesPerSecond float64) time.Duration {
 	return time.Duration(interval)
 }
 
-func (p *deletionPacer) acquire(ctx context.Context) error {
+func (p *DeletionLimiter) acquire(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -270,12 +379,14 @@ func (p *deletionPacer) acquire(ctx context.Context) error {
 		return nil
 	}
 
+	p.mu.Lock()
 	now := time.Now()
 	slot := p.nextSlot
 	if slot.Before(now) {
 		slot = now
 	}
 	p.nextSlot = slot.Add(p.interval)
+	p.mu.Unlock()
 
 	timer := time.NewTimer(time.Until(slot))
 	defer timer.Stop()

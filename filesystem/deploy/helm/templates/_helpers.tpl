@@ -37,7 +37,6 @@ CACHE_DIRECTORY: {{ .Values.storage.cacheDirectory | quote }}
 CLEANUP_THRESHOLD: {{ .Values.settings.cleanupThreshold | quote }}
 TARGET_THRESHOLD: {{ .Values.settings.targetThreshold | quote }}
 DRY_RUN: {{ .Values.settings.dryRun | quote }}
-LOG_LEVEL: {{ .Values.settings.logLevel | quote }}
 NUM_CRAWLER_PROCESSES: {{ .Values.settings.numCrawlerProcesses | quote }}
 LOGGER_INTERVAL_SECONDS: {{ .Values.settings.loggerIntervalSeconds | quote }}
 FILE_QUEUE_MAXSIZE: {{ .Values.settings.fileQueueMaxSize | quote }}
@@ -48,6 +47,9 @@ FILE_ACCESS_TIME_THRESHOLD_MINUTES: {{ .Values.settings.fileAccessTimeThresholdM
 HEX_BUCKET_LEN: {{ .Values.settings.hexBucketLen | quote }}
 ENABLE_DIR_CLEANUP: {{ .Values.settings.enableDirCleanup | quote }}
 DIR_CLEANUP_TTL_SECONDS: {{ .Values.settings.dirCleanupTTLSeconds | quote }}
+ENABLE_TMP_CLEANUP: {{ .Values.settings.enableTmpCleanup | quote }}
+TMP_FILE_MIN_AGE_MINUTES: {{ .Values.settings.tmpFileMinAgeMinutes | quote }}
+LOG_LEVEL: {{ .Values.settings.logLevel | quote }}
 LOG_FILE_PATH: {{ .Values.settings.logFilePath | quote }}
 STORAGE_EVENTS_ENDPOINT: {{ .Values.events.endpoint | quote }}
 {{- end -}}

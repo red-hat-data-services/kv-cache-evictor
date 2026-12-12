@@ -60,10 +60,10 @@ settings:
   deletionBatchSize: 100
 
   # Maximum deletion rate. DELETION_MAX_FILES_PER_SECOND. Zero means unlimited.
-  deletionMaxFilesPerSecond: 0
+  deletionMaxFilesPerSecond: 0.0
 
   # Files accessed within this many minutes are protected. FILE_ACCESS_TIME_THRESHOLD_MINUTES.
-  fileAccessTimeThresholdMinutes: 60
+  fileAccessTimeThresholdMinutes: 60.0
 
   # Length of the first hex-bucket directory name. HEX_BUCKET_LEN. Must match
   # the cache layout and be between 2 and 4.
@@ -73,7 +73,16 @@ settings:
   enableDirCleanup: true
 
   # Quiet period before an empty directory is removed. DIR_CLEANUP_TTL_SECONDS.
-  dirCleanupTTLSeconds: 120
+  dirCleanupTTLSeconds: 120.0
+
+  # Remove stale model-server block-write and probe temporary files.
+  # ENABLE_TMP_CLEANUP. Age cannot prove that a writer is gone, so this is off by default.
+  enableTmpCleanup: false
+
+  # Minimum temporary-file modification age in minutes. Decimal values are allowed.
+  # TMP_FILE_MIN_AGE_MINUTES. Zero and negative values are rejected when temporary-file cleanup is enabled.
+  # The default is 1440 minutes (24 hours).
+  tmpFileMinAgeMinutes: 1440.0
 
   # Optional additional append-only log file inside the container. LOG_FILE_PATH.
   # Empty disables the extra log file.
