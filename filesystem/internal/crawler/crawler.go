@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/deleter"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/filemeta"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/pending"
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/tmpfiles"
 )
 
 const (
@@ -26,12 +28,15 @@ const (
 )
 
 type Stats struct {
-	Discovered     int
-	Queued         int
-	SkippedHot     int
-	StatErrors     int
-	EmptyDirs      int
-	DuplicatePaths int
+	Discovered      int
+	Queued          int
+	SkippedHot      int
+	StatErrors      int
+	EmptyDirs       int
+	DuplicatePaths  int
+	TmpFilesDeleted int
+	TmpFilesSkipped int
+	TmpFileErrors   int
 }
 
 func HexModuloRanges(count int) [][2]uint64 {
@@ -80,9 +85,11 @@ func Run(
 	folderQueue chan<- string,
 	pendingPaths *pending.Paths,
 	logger *slog.Logger,
+	deletionLimiter *deleter.DeletionLimiter,
 ) error {
 	cachePath := filepath.Join(cfg.PVCMountPath, cfg.CacheDirectory)
 	stats := Stats{}
+	tmpCleaner := tmpfiles.NewTemporaryFileCleaner(cfg, cachePath, folderQueue, logger, moduloRange[0] == 0, deletionLimiter)
 	rescanDelay := rescanDelayMin
 	lastStatus := time.Now()
 	cacheRootMissingLogged := false
@@ -100,7 +107,12 @@ func Run(
 			pendingPaths,
 			&stats,
 			logger,
+			tmpCleaner,
 		)
+		tmpStats := tmpCleaner.Tick(ctx, false)
+		stats.TmpFilesDeleted = tmpStats.Deleted
+		stats.TmpFilesSkipped = tmpStats.SkippedRecent
+		stats.TmpFileErrors = tmpStats.Errors
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				return nil
@@ -118,6 +130,11 @@ func Run(
 			logger.Info("Crawler status",
 				slog.Int("discovered", stats.Discovered),
 				slog.Int("queued", stats.Queued),
+				slog.Int("tmpFilesDeleted", stats.TmpFilesDeleted),
+				slog.Int("tmpFilesSkippedRecent", stats.TmpFilesSkipped),
+				slog.Int("tmpFileErrors", stats.TmpFileErrors),
+			)
+			logger.Debug("Crawler internals",
 				slog.Int("skippedHot", stats.SkippedHot),
 				slog.Int("statErrors", stats.StatErrors),
 				slog.Int("emptyDirsQueued", stats.EmptyDirs),
@@ -128,7 +145,11 @@ func Run(
 
 		select {
 		case <-ctx.Done():
-			logger.Info("Crawler stopped", slog.Int("discovered", stats.Discovered), slog.Int("queued", stats.Queued))
+			logger.Info("Crawler stopped",
+				slog.Int("discovered", stats.Discovered),
+				slog.Int("queued", stats.Queued),
+				slog.Int("tmpFilesDeleted", stats.TmpFilesDeleted),
+			)
 			return nil
 		case <-time.After(rescanDelay):
 		}
@@ -165,30 +186,44 @@ func scan(
 	pendingPaths *pending.Paths,
 	stats *Stats,
 	logger *slog.Logger,
+	tmpCleaner *tmpfiles.TemporaryFileCleaner,
 ) error {
-	return filepath.WalkDir(cachePath, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if path == cachePath {
-				return walkErr
+	walk := func(temporaryFilesOnly bool) error {
+		return filepath.WalkDir(cachePath, func(path string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if path == cachePath {
+					return walkErr
+				}
+				logger.Debug("Cannot read directory", slog.String("path", path), slog.Any("error", walkErr))
+				return nil
 			}
-			logger.Debug("Cannot read directory", slog.String("path", path), slog.Any("error", walkErr))
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !entry.IsDir() || path == cachePath {
+				return nil
+			}
+
+			// processRankDir reads each directory once. It returns true for rank
+			// directories, including empty flat rank directories, so WalkDir does
+			// not traverse their contents again.
+			if processRankDir(
+				ctx, cfg, path, moduloRange, deletionActive, fileQueue, folderQueue,
+				pendingPaths, stats, tmpCleaner, temporaryFilesOnly,
+			) {
+				return fs.SkipDir
+			}
 			return nil
-		}
-		if err := ctx.Err(); err != nil {
+		})
+	}
+
+	if cfg.EnableTmpCleanup {
+		if err := walk(true); err != nil {
 			return err
 		}
-		if !entry.IsDir() || path == cachePath {
-			return nil
-		}
-
-		// processRankDir reads each directory once. It returns true for rank
-		// directories, including empty flat rank directories, so WalkDir does
-		// not traverse their contents again.
-		if processRankDir(ctx, cfg, path, moduloRange, deletionActive, fileQueue, folderQueue, pendingPaths, stats) {
-			return fs.SkipDir
-		}
-		return nil
-	})
+		tmpCleaner.Tick(ctx, false)
+	}
+	return walk(false)
 }
 
 func processRankDir(
@@ -201,6 +236,8 @@ func processRankDir(
 	folderQueue chan<- string,
 	pendingPaths *pending.Paths,
 	stats *Stats,
+	tmpCleaner *tmpfiles.TemporaryFileCleaner,
+	temporaryFilesOnly bool,
 ) bool {
 	firstEntries, err := os.ReadDir(rankPath)
 	if err != nil {
@@ -254,25 +291,31 @@ func processRankDir(
 				if ctx.Err() != nil {
 					return isRankDir
 				}
-				if binEntry.IsDir() || !strings.HasSuffix(binEntry.Name(), ".bin") {
+				if binEntry.IsDir() {
+					continue
+				}
+				path := filepath.Join(secondPath, binEntry.Name())
+				if binEntry.Type().IsRegular() && tmpfiles.IsBlockFile(binEntry.Name()) {
+					hasBinFile = true // A fresh writer file keeps this bucket non-empty.
+					if temporaryFilesOnly {
+						tmpCleaner.OnDiscovered(ctx, path)
+					}
+					continue
+				}
+				if temporaryFilesOnly {
+					continue
+				}
+				if !strings.HasSuffix(binEntry.Name(), ".bin") {
 					continue
 				}
 				hasBinFile = true
-				offerFile(
-					ctx,
-					cfg,
-					filepath.Join(secondPath, binEntry.Name()),
-					deletionActive,
-					fileQueue,
-					pendingPaths,
-					stats,
-				)
+				offerFile(ctx, cfg, path, deletionActive, fileQueue, pendingPaths, stats, tmpCleaner)
 			}
-			if !hasBinFile {
+			if !temporaryFilesOnly && !hasBinFile {
 				offerFolder(ctx, folderQueue, secondPath, cfg.DirCleanupTTL, stats)
 			}
 		}
-		if !hasSecondBucket {
+		if !temporaryFilesOnly && !hasSecondBucket {
 			offerFolder(ctx, folderQueue, firstPath, cfg.DirCleanupTTL, stats)
 		}
 	}
@@ -280,7 +323,7 @@ func processRankDir(
 	if !isRankDir {
 		return false
 	}
-	if !hasFirstBucket {
+	if !temporaryFilesOnly && !hasFirstBucket {
 		if modulo, ok := flatRankModulo(rankPath); ok && (modulo < moduloRange[0] || modulo > moduloRange[1]) {
 			return true
 		}
@@ -297,8 +340,11 @@ func offerFile(
 	fileQueue chan<- string,
 	pendingPaths *pending.Paths,
 	stats *Stats,
+	tmpCleaner *tmpfiles.TemporaryFileCleaner,
 ) {
-	if !waitForQueueSlot(ctx, deletionActive, fileQueue, cfg.FileQueueMinSize, cfg.FileQueueMaxSize) {
+	if !waitForQueueSlot(ctx, deletionActive, fileQueue, cfg.FileQueueMinSize, cfg.FileQueueMaxSize, func() {
+		tmpCleaner.Tick(ctx, false)
+	}) {
 		return
 	}
 
@@ -331,6 +377,7 @@ func offerFile(
 			pendingPaths.Remove(path)
 			return
 		case <-time.After(queuePollInterval):
+			tmpCleaner.Tick(ctx, false)
 		}
 	}
 }
@@ -341,6 +388,7 @@ func waitForQueueSlot(
 	fileQueue chan<- string,
 	minQueueSize int,
 	maxQueueSize int,
+	onWait func(),
 ) bool {
 	for {
 		if ctx.Err() != nil {
@@ -354,6 +402,9 @@ func waitForQueueSlot(
 		}
 		if len(fileQueue) < targetSize {
 			return true
+		}
+		if onWait != nil {
+			onWait()
 		}
 
 		select {

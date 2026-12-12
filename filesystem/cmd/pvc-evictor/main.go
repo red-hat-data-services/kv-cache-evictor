@@ -47,6 +47,8 @@ func run() error {
 		slog.Int("crawlers", cfg.NumCrawlerProcesses),
 		slog.Bool("dryRun", cfg.DryRun),
 		slog.Bool("directoryCleanup", cfg.EnableDirCleanup),
+		slog.Bool("temporaryFileCleanup", cfg.EnableTmpCleanup),
+		slog.Float64("tmpFileMinAgeMinutes", cfg.TmpFileMinAgeMinutes),
 	)
 
 	return service.Run(ctx, &cfg, logger)

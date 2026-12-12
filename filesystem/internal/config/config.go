@@ -28,6 +28,8 @@ const (
 	DefaultHexBucketLen              = 3
 	DefaultEnableDirCleanup          = true
 	DefaultDirCleanupTTL             = 120 * time.Second
+	DefaultEnableTmpCleanup          = false
+	DefaultTmpFileMinAgeMinutes      = 1440.0
 	DefaultStorageEventsEndpoint     = ""
 
 	// MaxFileQueueSize caps FILE_QUEUE_MAXSIZE. Both queues are Go channels,
@@ -52,6 +54,8 @@ type Config struct {
 	HexBucketLen              int
 	EnableDirCleanup          bool
 	DirCleanupTTL             time.Duration
+	EnableTmpCleanup          bool
+	TmpFileMinAgeMinutes      float64
 	LogFilePath               string
 	StorageEventsEndpoint     string
 }
@@ -95,6 +99,14 @@ func FromEnvAndFlags(args []string) (Config, error) {
 	enableDirCleanup := flags.Bool("enable-dir-cleanup", DefaultEnableDirCleanup, "remove eligible empty directories")
 	dirCleanupTTLSeconds := flags.Float64(
 		"dir-cleanup-ttl-seconds", durationToSeconds(DefaultDirCleanupTTL), "empty-directory quiet period in seconds",
+	)
+	enableTmpCleanup := flags.Bool(
+		"enable-tmp-cleanup", DefaultEnableTmpCleanup, "remove stale model server temporary files",
+	)
+	tmpFileMinAgeMinutes := flags.Float64(
+		"tmp-file-min-age-minutes",
+		DefaultTmpFileMinAgeMinutes,
+		"minimum modification (in minute) age before a temporary file is removed",
 	)
 	logFilePath := flags.String("log-file-path", "", "additional log file path")
 	storageEventsEndpoint := flags.String(
@@ -187,6 +199,22 @@ func FromEnvAndFlags(args []string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("invalid ENABLE_DIR_CLEANUP: %w", err)
 	}
+	enableTmpCleanupValue, err := boolSetting(
+		flags, "enable-tmp-cleanup", *enableTmpCleanup, "ENABLE_TMP_CLEANUP", DefaultEnableTmpCleanup,
+	)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid ENABLE_TMP_CLEANUP: %w", err)
+	}
+	tmpFileMinAgeMinutesValue, err := floatSetting(
+		flags,
+		"tmp-file-min-age-minutes",
+		*tmpFileMinAgeMinutes,
+		"TMP_FILE_MIN_AGE_MINUTES",
+		DefaultTmpFileMinAgeMinutes,
+	)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid TMP_FILE_MIN_AGE_MINUTES: %w", err)
+	}
 
 	cfg := Config{
 		PVCMountPath:              stringSetting(flags, "pvc-mount-path", *pvcMountPath, "PVC_MOUNT_PATH", DefaultPVCMountPath),
@@ -205,6 +233,8 @@ func FromEnvAndFlags(args []string) (Config, error) {
 		HexBucketLen:              hexBucketLenValue,
 		EnableDirCleanup:          enableDirCleanupValue,
 		DirCleanupTTL:             secondsToDuration(dirCleanupTTLSecondsValue),
+		EnableTmpCleanup:          enableTmpCleanupValue,
+		TmpFileMinAgeMinutes:      tmpFileMinAgeMinutesValue,
 		LogFilePath:               stringSetting(flags, "log-file-path", *logFilePath, "LOG_FILE_PATH", ""),
 		StorageEventsEndpoint: stringSetting(
 			flags,
@@ -307,6 +337,19 @@ func (c *Config) Validate() error {
 	}
 	if c.DirCleanupTTL < 0 {
 		return fmt.Errorf("DIR_CLEANUP_TTL_SECONDS must not be negative")
+	}
+	if c.EnableTmpCleanup {
+		maxMinutes := float64(math.MaxInt64) / float64(time.Minute)
+		if math.IsNaN(c.TmpFileMinAgeMinutes) ||
+			math.IsInf(c.TmpFileMinAgeMinutes, 0) ||
+			c.TmpFileMinAgeMinutes <= 0 ||
+			c.TmpFileMinAgeMinutes > maxMinutes {
+			return fmt.Errorf(
+				"TMP_FILE_MIN_AGE_MINUTES must be a finite positive value no greater than %g when ENABLE_TMP_CLEANUP is true, got %v",
+				maxMinutes,
+				c.TmpFileMinAgeMinutes,
+			)
+		}
 	}
 	return nil
 }
