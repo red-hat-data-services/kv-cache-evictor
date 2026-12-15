@@ -1,6 +1,6 @@
 module github.com/llm-d-incubation/kv-cache-evictor/filesystem
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/go-zeromq/zmq4 v0.17.0

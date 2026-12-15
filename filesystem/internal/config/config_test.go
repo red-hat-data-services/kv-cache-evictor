@@ -250,6 +250,74 @@ func TestValidateDeletionRate(t *testing.T) {
 	}
 }
 
+func TestTmpCleanupDefaultsOff(t *testing.T) {
+	t.Setenv("ENABLE_TMP_CLEANUP", "")
+	t.Setenv("TMP_FILE_MIN_AGE_MINUTES", "")
+
+	cfg, err := FromEnvAndFlags(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EnableTmpCleanup {
+		t.Fatal("temporary-file cleanup must default to off")
+	}
+	if cfg.TmpFileMinAgeMinutes != 1440 {
+		t.Fatalf("temporary-file minimum age = %v, want 1440 minutes", cfg.TmpFileMinAgeMinutes)
+	}
+}
+
+func TestTmpCleanupEnvironmentAndFlags(t *testing.T) {
+	t.Setenv("ENABLE_TMP_CLEANUP", "true")
+	t.Setenv("TMP_FILE_MIN_AGE_MINUTES", "0.5")
+
+	cfg, err := FromEnvAndFlags(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.EnableTmpCleanup || cfg.TmpFileMinAgeMinutes != 0.5 {
+		t.Fatalf("temporary-file settings = %v/%v, want true/0.5", cfg.EnableTmpCleanup, cfg.TmpFileMinAgeMinutes)
+	}
+
+	t.Setenv("ENABLE_TMP_CLEANUP", "")
+	t.Setenv("TMP_FILE_MIN_AGE_MINUTES", "")
+	cfg, err = FromEnvAndFlags([]string{"--enable-tmp-cleanup", "--tmp-file-min-age-minutes", "15"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.EnableTmpCleanup || cfg.TmpFileMinAgeMinutes != 15 {
+		t.Fatalf("temporary-file flag settings = %v/%v, want true/15", cfg.EnableTmpCleanup, cfg.TmpFileMinAgeMinutes)
+	}
+}
+
+func TestValidateTmpFileMinimumAge(t *testing.T) {
+	tests := []struct {
+		name    string
+		enabled bool
+		minAge  float64
+		wantErr bool
+	}{
+		{name: "disabled allows zero", enabled: false, minAge: 0},
+		{name: "disabled allows negative", enabled: false, minAge: -1},
+		{name: "enabled accepts positive", enabled: true, minAge: 1},
+		{name: "enabled rejects zero", enabled: true, minAge: 0, wantErr: true},
+		{name: "enabled rejects negative", enabled: true, minAge: -1, wantErr: true},
+		{name: "enabled rejects NaN", enabled: true, minAge: math.NaN(), wantErr: true},
+		{name: "enabled rejects infinity", enabled: true, minAge: math.Inf(1), wantErr: true},
+		{name: "enabled rejects overflow", enabled: true, minAge: 1e30, wantErr: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := validBaseConfig()
+			cfg.EnableTmpCleanup = test.enabled
+			cfg.TmpFileMinAgeMinutes = test.minAge
+			if err := cfg.Validate(); (err != nil) != test.wantErr {
+				t.Fatalf("Validate() error = %v, wantErr %v", err, test.wantErr)
+			}
+		})
+	}
+}
+
 func TestValidateRejectsNonFiniteThresholds(t *testing.T) {
 	base := Config{
 		PVCMountPath:            "/cache",

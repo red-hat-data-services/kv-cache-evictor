@@ -63,15 +63,16 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	defer cancel()
 
 	fileQueue := make(chan string, cfg.FileQueueMaxSize)
-	// folderQueue stays nil when directory cleanup is disabled. Crawlers and
-	// the deleter then skip empty directories instead of filling a queue
-	// that nobody reads.
+	// A nil folderQueue disables directory cleanup, including during dry runs.
+	// The crawler and deleter skip enqueueing when the queue is nil.
+	// The folder cleaner starts only when the queue is initialized.
 	var folderQueue chan string
-	if cfg.EnableDirCleanup {
+	if cfg.EnableDirCleanup && !cfg.DryRun {
 		folderQueue = make(chan string, cfg.FileQueueMaxSize)
 	}
 	deletionActive := &atomic.Bool{}
 	pendingFilePaths := pending.NewPaths()
+	deletionLimiter := deleter.NewDeletionLimiter(cfg.DeletionMaxFilesPerSecond)
 
 	var workers sync.WaitGroup
 	for workerID, moduloRange := range crawler.HexModuloRanges(cfg.NumCrawlerProcesses) {
@@ -88,6 +89,7 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 				folderQueue,
 				pendingFilePaths,
 				workerLogger,
+				deletionLimiter,
 			)
 		})
 	}
@@ -97,10 +99,11 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	})
 
 	startSupervisedWorker(runCtx, &workers, logger, "deleter", func(ctx context.Context) error {
-		return deleter.New(cfg, publisher, pendingFilePaths).Run(ctx, deletionActive, fileQueue, folderQueue, logger)
+		return deleter.NewWithLimiter(cfg, publisher, pendingFilePaths, deletionLimiter).
+			Run(ctx, deletionActive, fileQueue, folderQueue, logger)
 	})
 
-	if cfg.EnableDirCleanup {
+	if folderQueue != nil {
 		startSupervisedWorker(runCtx, &workers, logger, "folder cleaner", func(ctx context.Context) error {
 			return cleaner.Run(ctx, cachePath, folderQueue, logger)
 		})
@@ -126,7 +129,7 @@ func waitForCacheRoot(ctx context.Context, path string, logger *slog.Logger) err
 
 		if !waiting {
 			logger.Warn(
-				"Waiting for vLLM cache root",
+				"Waiting for model server cache root",
 				slog.String("path", path),
 				slog.Duration("timeout", cacheRootWaitTimeoutValue),
 			)

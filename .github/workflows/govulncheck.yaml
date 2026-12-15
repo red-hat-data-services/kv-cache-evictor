@@ -1,0 +1,45 @@
+name: Go vulnerability check
+
+"on":
+  pull_request:
+    paths:
+      - filesystem/go.mod
+      - filesystem/go.sum
+      - filesystem/cmd/**
+      - filesystem/internal/**
+      - .github/workflows/govulncheck.yaml
+  push:
+    branches:
+      - main
+    paths:
+      - filesystem/go.mod
+      - filesystem/go.sum
+      - filesystem/cmd/**
+      - filesystem/internal/**
+      - .github/workflows/govulncheck.yaml
+  schedule:
+    - cron: 0 3 * * 1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Run govulncheck
+        uses: golang/govulncheck-action@v1
+        with:
+          go-version-file: filesystem/go.mod
+          check-latest: false
+          cache-dependency-path: filesystem/go.sum
+          work-dir: filesystem
+          go-package: ./...

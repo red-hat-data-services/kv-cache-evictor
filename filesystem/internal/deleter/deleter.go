@@ -2,6 +2,7 @@ package deleter
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"math"
@@ -23,31 +24,54 @@ const (
 	partialBatchTimeout     = 5 * time.Second
 	modelMetadataRetryDelay = 5 * time.Second
 	modelMetadataRetryCount = 3
+	// modelMetadataRecheckInterval is how long a model whose config.json could
+	// not be read is skipped before the deleter reads its config.json again.
+	modelMetadataRecheckInterval = 30 * time.Second
 )
 
-var metadataRetryDelay = modelMetadataRetryDelay
+var (
+	metadataRetryDelay   = modelMetadataRetryDelay
+	metadataRecheckDelay = modelMetadataRecheckInterval
+)
 
 type EventPublisher interface {
 	PublishBlocksRemoved(ctx context.Context, blockHashes []uint64, modelName string) error
 }
 
 type Deleter struct {
-	cfg          *config.Config
-	cachePath    string
-	publisher    EventPublisher
-	modelNames   sync.Map
-	pacer        *deletionPacer
-	pendingPaths *pending.Paths
-	filesDeleted atomic.Uint64
-	bytesFreed   atomic.Int64
+	cfg        *config.Config
+	cachePath  string
+	publisher  EventPublisher
+	modelNames sync.Map
+	// modelNameMisses maps a model directory whose config.json could not be
+	// read to the time its config.json may be read again. Only the events of
+	// that model are skipped until then.
+	modelNameMisses sync.Map
+	limiter         *DeletionLimiter
+	pendingPaths    *pending.Paths
+	filesDeleted    atomic.Uint64
+	bytesFreed      atomic.Int64
 }
 
 func New(cfg *config.Config, publisher EventPublisher, pendingPaths *pending.Paths) *Deleter {
+	return NewWithLimiter(cfg, publisher, pendingPaths, nil)
+}
+
+// NewWithLimiter returns a deleter that shares limiter with other deletion paths.
+func NewWithLimiter(
+	cfg *config.Config,
+	publisher EventPublisher,
+	pendingPaths *pending.Paths,
+	limiter *DeletionLimiter,
+) *Deleter {
+	if limiter == nil {
+		limiter = NewDeletionLimiter(cfg.DeletionMaxFilesPerSecond)
+	}
 	return &Deleter{
 		cfg:          cfg,
 		cachePath:    filepath.Join(cfg.PVCMountPath, cfg.CacheDirectory),
 		publisher:    publisher,
-		pacer:        newDeletionPacer(cfg.DeletionMaxFilesPerSecond),
+		limiter:      limiter,
 		pendingPaths: pendingPaths,
 	}
 }
@@ -158,7 +182,7 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 	for _, path := range batch {
 		// On shutdown, stop deleting but still report the files already
 		// deleted in this batch below. Otherwise their BlockRemoved events are lost.
-		if err := d.pacer.acquire(ctx); err != nil {
+		if err := d.limiter.acquire(ctx); err != nil {
 			break
 		}
 		info, err := filemeta.Stat(path)
@@ -231,19 +255,115 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 	d.bytesFreed.Add(bytesFreed)
 }
 
+type TemporaryFileStats struct {
+	Deleted       int
+	SkippedRecent int
+	Errors        int
+}
+
+// DeleteTemporaryFiles removes only paths already recognized as vLLM temporary
+// files. It uses mtime, never publishes BlockRemoved events, and does not use
+// the cache-block access-time threshold.
+func (d *Deleter) DeleteTemporaryFiles(
+	ctx context.Context,
+	paths []string,
+	folderQueue chan<- string,
+	logger *slog.Logger,
+) TemporaryFileStats {
+	var stats TemporaryFileStats
+	minAge := time.Duration(d.cfg.TmpFileMinAgeMinutes * float64(time.Minute))
+	if len(paths) == 0 || minAge <= 0 {
+		return stats
+	}
+	batchSize := d.cfg.DeletionBatchSize
+	if batchSize < 1 {
+		batchSize = 1
+	}
+	isEligible := func(path string) bool {
+		info, err := os.Lstat(path)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				stats.Errors++
+				logger.Warn("Cannot stat temporary file", slog.String("path", path), slog.Any("error", err))
+			}
+			return false
+		}
+		if !info.Mode().IsRegular() || time.Since(info.ModTime()) < minAge {
+			if info.Mode().IsRegular() {
+				stats.SkippedRecent++
+			}
+			return false
+		}
+		return true
+	}
+
+	for start := 0; start < len(paths); start += batchSize {
+		end := min(start+batchSize, len(paths))
+		for _, path := range paths[start:end] {
+			if ctx.Err() != nil {
+				return stats
+			}
+			if !isEligible(path) {
+				continue
+			}
+			if d.cfg.DryRun {
+				stats.Deleted++
+				logger.Debug("Dry-run temporary file deletion", slog.String("path", path))
+				continue
+			}
+			if err := d.limiter.acquire(ctx); err != nil {
+				return stats
+			}
+			if !isEligible(path) {
+				continue
+			}
+
+			parent := ""
+			var parentModTime time.Time
+			if folderQueue != nil {
+				parent = filepath.Dir(path)
+				if parent != d.cachePath && d.cfg.DirCleanupTTL > 0 {
+					parentModTime = filemeta.DirModTime(parent)
+				}
+			}
+			if err := os.Remove(path); err != nil {
+				if !os.IsNotExist(err) {
+					stats.Errors++
+					logger.Warn("Cannot delete temporary file", slog.String("path", path), slog.Any("error", err))
+				}
+				continue
+			}
+			stats.Deleted++
+			logger.Debug("Deleted stale temporary file", slog.String("path", path))
+			if folderQueue != nil && parent != d.cachePath &&
+				filemeta.DirCleanupDue(parentModTime, time.Now(), d.cfg.DirCleanupTTL) {
+				select {
+				case folderQueue <- parent:
+				default:
+				case <-ctx.Done():
+				}
+			}
+		}
+	}
+	return stats
+}
+
 func (d *Deleter) releasePaths(paths []string) {
 	for _, path := range paths {
 		d.pendingPaths.Remove(path)
 	}
 }
 
-type deletionPacer struct {
+// DeletionLimiter applies one deletion rate across all users that share it.
+type DeletionLimiter struct {
+	mu       sync.Mutex
 	interval time.Duration
 	nextSlot time.Time
 }
 
-func newDeletionPacer(maxFilesPerSecond float64) *deletionPacer {
-	return &deletionPacer{interval: intervalForRate(maxFilesPerSecond)}
+// NewDeletionLimiter returns a limiter for the configured maximum deletion rate.
+func NewDeletionLimiter(maxFilesPerSecond float64) *DeletionLimiter {
+	return &DeletionLimiter{interval: intervalForRate(maxFilesPerSecond)}
 }
 
 // intervalForRate returns the delay between two deletions. A rate of 0 (or
@@ -262,7 +382,7 @@ func intervalForRate(maxFilesPerSecond float64) time.Duration {
 	return time.Duration(interval)
 }
 
-func (p *deletionPacer) acquire(ctx context.Context) error {
+func (p *DeletionLimiter) acquire(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -270,12 +390,14 @@ func (p *deletionPacer) acquire(ctx context.Context) error {
 		return nil
 	}
 
+	p.mu.Lock()
 	now := time.Now()
 	slot := p.nextSlot
 	if slot.Before(now) {
 		slot = now
 	}
 	p.nextSlot = slot.Add(p.interval)
+	p.mu.Unlock()
 
 	timer := time.NewTimer(time.Until(slot))
 	defer timer.Stop()
@@ -294,16 +416,24 @@ func (d *Deleter) logStopped(logger *slog.Logger) {
 	)
 }
 
+// minBlockHashHexLen is the shortest file name stem that is a block hash:
+// 8 bytes, written by caches from before the fs backend used the full hash.
+const minBlockHashHexLen = 16
+
+// blockHashFromPath returns the block hash for a cache file. The fs backend
+// names files with the full hash in hex: 64 characters for sha256, 32 for
+// xxhash, and 16 for older caches. The storage event publisher masks a stored
+// block hash to its lower 64 bits, so a removed block must be reported the
+// same way, with the last 16 hex characters of the name.
 func blockHashFromPath(path string) (uint64, bool) {
-	base := filepath.Base(path)
-	if !strings.HasSuffix(base, ".bin") {
+	value, ok := strings.CutSuffix(filepath.Base(path), ".bin")
+	if !ok || len(value) < minBlockHashHexLen {
 		return 0, false
 	}
-	value := strings.TrimSuffix(base, ".bin")
-	if len(value) != 16 {
+	if _, err := hex.DecodeString(value); err != nil {
 		return 0, false
 	}
-	parsed, err := strconv.ParseUint(value, 16, 64)
+	parsed, err := strconv.ParseUint(value[len(value)-minBlockHashHexLen:], 16, 64)
 	return parsed, err == nil
 }
 
@@ -357,19 +487,47 @@ func (d *Deleter) modelConfigPath(path string) (string, bool) {
 }
 
 func (d *Deleter) modelNameWithRetry(ctx context.Context, path string, logger *slog.Logger) (string, bool) {
-	configPath, _ := d.modelConfigPath(path)
-	for attempt := 0; attempt <= modelMetadataRetryCount; attempt++ {
+	configPath, ok := d.modelConfigPath(path)
+	if !ok {
+		// The path is not under a <model>_r<rank> directory, so there is no
+		// config.json to wait for.
+		return "", false
+	}
+	baseDir := filepath.Dir(configPath)
+
+	// A model whose config.json already failed its retries is read once more
+	// per recheck interval, without waiting, so its files do not stall the
+	// batch and the other models keep their events.
+	retries := modelMetadataRetryCount
+	if value, missed := d.modelNameMisses.Load(baseDir); missed {
+		if recheckAt, ok := value.(time.Time); ok && time.Now().Before(recheckAt) {
+			return "", false
+		}
+		retries = 0
+	}
+
+	for attempt := 0; attempt <= retries; attempt++ {
 		if modelName, ok := d.modelName(path); ok {
+			if _, missed := d.modelNameMisses.LoadAndDelete(baseDir); missed {
+				logger.Info(
+					"Resuming storage events for model; config.json is readable again",
+					slog.String("configFile", configPath),
+					slog.String("model", modelName),
+				)
+			}
 			return modelName, true
 		}
-		if attempt == modelMetadataRetryCount {
-			logger.Error(
-				"Disabling storage event publishing because config.json is unavailable",
-				slog.String("configFile", configPath),
-				slog.String("cacheFile", path),
-				slog.Int("retries", modelMetadataRetryCount),
-			)
-			d.publisher = nil
+		if attempt == retries {
+			_, missedBefore := d.modelNameMisses.Swap(baseDir, time.Now().Add(metadataRecheckDelay))
+			if !missedBefore {
+				logger.Error(
+					"Skipping storage events for model because config.json is unavailable",
+					slog.String("configFile", configPath),
+					slog.String("cacheFile", path),
+					slog.Int("retries", retries),
+					slog.Duration("recheckInterval", metadataRecheckDelay),
+				)
+			}
 			return "", false
 		}
 
