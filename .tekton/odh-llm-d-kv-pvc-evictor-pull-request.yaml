@@ -1,24 +1,25 @@
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
-  annotations:
-    rhoai.redhat.com/managed-by: red-hat-data-services/konflux-central
-    build.appstudio.openshift.io/repo: https://github.com/red-hat-data-services/kv-cache-evictor?rev={{revision}}
-    build.appstudio.redhat.com/commit_sha: '{{revision}}'
-    build.appstudio.redhat.com/pull_request_number: '{{pull_request_number}}'
-    build.appstudio.redhat.com/target_branch: '{{target_branch}}'
-    pipelinesascode.tekton.dev/cancel-in-progress: "true"
-    pipelinesascode.tekton.dev/max-keep-runs: "3"
-    pipelinesascode.tekton.dev/on-cel-expression: |-
-      konflux_cluster == "stone-prod-p01"
-      && (event == "pull_request" || event == "issue_comment")
-      && (files.all.exists(p, ! p.matches('^\\.tekton/')) || ".tekton/odh-llm-d-kv-pvc-evictor-pull-request.yaml".pathChanged())
-  labels:
-    appstudio.openshift.io/application: rhoai-v3-7-ea-1
-    appstudio.openshift.io/component: odh-llm-d-kv-pvc-evictor-v3-7-ea-1
-    pipelines.appstudio.openshift.io/type: build
   name: odh-llm-d-kv-pvc-evictor-on-pull-request-{{pull_request_number}}
+  labels:
+    appstudio.openshift.io/application: rhoai-v3-7
+    appstudio.openshift.io/component: odh-llm-d-kv-pvc-evictor-v3-7
+    pipelines.appstudio.openshift.io/type: build
   namespace: rhoai-tenant
+  annotations:
+    build.appstudio.openshift.io/repo: "https://github.com/red-hat-data-services/kv-cache-evictor?rev={{revision}}"
+    build.appstudio.redhat.com/commit_sha: "{{revision}}"
+    build.appstudio.redhat.com/target_branch: "{{target_branch}}"
+    build.appstudio.redhat.com/pull_request_number: "{{pull_request_number}}"
+    pipelinesascode.tekton.dev/max-keep-runs: "3"
+    pipelinesascode.tekton.dev/cancel-in-progress: "true"
+    pipelinesascode.tekton.dev/on-comment: "^/build-konflux"
+    pipelinesascode.tekton.dev/on-cel-expression: |-
+      event == "pull_request"
+      && target_branch == "rhoai-3.7"
+      && konflux_cluster == "stone-prod-p02"
+      && (files.all.exists(p, ! p.matches('^\\.tekton/')) || ".tekton/odh-llm-d-kv-pvc-evictor-pull-request.yaml".pathChanged())
 spec:
   params:
   - name: git-url
@@ -27,14 +28,6 @@ spec:
     value: '{{revision}}'
   - name: output-image
     value: quay.io/rhoai/odh-llm-d-kv-pvc-evictor-rhel9:on-pr-{{pull_request_number}}
-  - name: additional-labels
-    value:
-    - version=on-pr-{{revision}}
-    - io.openshift.tags=odh-llm-d-kv-pvc-evictor
-  - name: image-expires-after
-    value: 30d
-  - name: enable-slack-failure-notification
-    value: "false"
   - name: dockerfile
     value: Dockerfile.konflux
   - name: path-context
@@ -42,7 +35,7 @@ spec:
   - name: hermetic
     value: true
   - name: rhoai-version
-    value: "3.7.0-ea.1"
+    value: "3.7.0"
   - name: prefetch-input
     value: |
       [
@@ -59,13 +52,17 @@ spec:
     value:
     - linux/x86_64
     - linux-m2xlarge/arm64
+  - name: image-expires-after
+    value: 30d
+  - name: enable-slack-failure-notification
+    value: "false"
   pipelineRef:
     resolver: git
     params:
     - name: url
       value: https://github.com/red-hat-data-services/konflux-central.git
     - name: revision
-      value: '{{ cel: pac.target_branch.matches("^rhoai-\\d+\\.\\d+(-ea\\.\\d+)?$") ? pac.target_branch : "main" }}'
+      value: 'rhoai-3.7'
     - name: pathInRepo
       value: pipelines/multi-arch-container-build.yaml
   taskRunSpecs:
@@ -80,7 +77,7 @@ spec:
           cpu: "500m"
           memory: "1Gi"
   taskRunTemplate:
-    serviceAccountName: build-pipeline-odh-llm-d-kv-pvc-evictor-v3-7-ea-1
+    serviceAccountName: build-pipeline-odh-llm-d-kv-pvc-evictor-v3-7
   workspaces:
   - name: git-auth
     secret:
