@@ -89,7 +89,7 @@ Files whose access time is newer than `FILE_ACCESS_TIME_THRESHOLD_MINUTES` are p
 | `CACHE_DIRECTORY` | `--cache-directory` | `kv/model-cache/models` | Cache root below `PVC_MOUNT_PATH` |
 | `CLEANUP_THRESHOLD` | `--cleanup-threshold` | `85.0` | Mounted-filesystem usage percentage that starts cold `.bin` file deletion |
 | `TARGET_THRESHOLD` | `--target-threshold` | `70.0` | Mounted-filesystem usage percentage that stops cold `.bin` file deletion |
-| `DRY_RUN` | `--dry-run` | `false` | Log file deletion decisions and retain cache files and directories |
+| `DRY_RUN` | `--dry-run` | `false` | Log a snapshot of deletion candidates and retain cache files and directories |
 | `LOG_LEVEL` | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
 | `NUM_CRAWLER_PROCESSES` | `--num-crawler-processes` | `8` | Crawler workers; must be a power of two from 1 to 16 |
 | `LOGGER_INTERVAL_SECONDS` | `--logger-interval-seconds` | `0.5` | Filesystem usage check interval; decimal seconds are allowed |
@@ -104,7 +104,7 @@ Files whose access time is newer than `FILE_ACCESS_TIME_THRESHOLD_MINUTES` are p
 | `ENABLE_TMP_CLEANUP` | `--enable-tmp-cleanup` | `false` | Remove stale `<block-hash>.bin_<random-or-uuid>.tmp`, `.o_direct_probe_<random>.tmp`, `.xattr_probe_<random>.tmp`, and `.gds_probe_<uuid>.tmp` files |
 | `TMP_FILE_MIN_AGE_MINUTES` | `--tmp-file-min-age-minutes` | `1440.0` | Minimum temporary-file mtime age; 1440 minutes is 24 hours, and decimal minutes are allowed |
 | `LOG_FILE_PATH` | `--log-file-path` | empty | Additional append-only log file |
-| `STORAGE_EVENTS_ENDPOINT` | `--storage-events-endpoint` | empty | ZMQ endpoint for `BlockRemoved` events |
+| `STORAGE_EVENTS_ENDPOINT` | `--storage-events-endpoint` | `tcp://*:5570` | ZMQ endpoint for `BlockRemoved` events; empty disables publishing |
 
 `TARGET_THRESHOLD` must be lower than `CLEANUP_THRESHOLD`. The cache directory must be a relative path below `PVC_MOUNT_PATH`.
 `CLEANUP_THRESHOLD` and `TARGET_THRESHOLD` are percentages of the mounted filesystem’s usable capacity, not of `PVC.spec.resources.requests.storage`.
@@ -121,6 +121,9 @@ The service uses two filesystem timestamps:
 
 The service does not use `ctime`.
 
+`DRY_RUN` does not run the final access-time post-check that real deletion performs after a file leaves the queue.
+Its cold-file batch count is a snapshot of files selected as cold during discovery. If a file becomes hot before the real deletion post-check, the file is not deleted.
+
 When `ENABLE_TMP_CLEANUP` is enabled, the service removes only stale
 - `<block-hash>.bin_<random>.tmp`
 - `<block-hash>.bin_<uuid>.tmp`
@@ -132,7 +135,8 @@ Probe files are handled by one crawler to avoid races.
 
 ## Storage events
 
-When `STORAGE_EVENTS_ENDPOINT` is empty, the service is in disk-cleanup-only mode: cold `.bin` deletion runs without `BlockRemoved` events and does not require a model's `config.json`.
+`STORAGE_EVENTS_ENDPOINT` defaults to `tcp://*:5570`. When it is set, the service opens a ZMQ PUB socket and publishes events after successful deletions.
+Set it to an empty value for disk-cleanup-only mode only. In that mode, cold `.bin` deletion runs without `BlockRemoved` events and does not require a model's `config.json`.
 This mode assumes no consumer keeps a storage-tier routing index for these blocks.
 
 Precise-prefix storage-tier routing requires both event types.
@@ -145,7 +149,6 @@ The router EPP must be able to subscribe to both publishers.
 Do not leave `STORAGE_EVENTS_ENDPOINT` empty in this deployment: cleanup can remove files
 without removal events, and the router storage-tier index can retain blocks that no longer exist.
 
-When `STORAGE_EVENTS_ENDPOINT` is set, the service opens a ZMQ PUB socket and publishes events after successful deletions.
 The topic is `kv@SHARED_STORAGE@<model-name>`. The model name is read from the model's `config.json` file.
 If that metadata cannot be read after retries, the service skips that model's `.bin` files until the metadata is readable.
 It reads that model's `config.json` again after 30 seconds when another block from that model is a deletion candidate.
@@ -153,7 +156,7 @@ Events for other models are not affected.
 If the publisher cannot start, the service stops so the Pod can restart and retry it.
 Eligible `.bin` files stay on disk until the publisher starts.
 
-ZMQ `tcp://` event publishing is not encrypted or authenticated. It is disabled by default.
+ZMQ `tcp://` event publishing is not encrypted or authenticated.
 In standalone mode, set `events.networkPolicy.enabled` and list the subscriber pods in `events.networkPolicy.from`.
 Kubernetes combines the ingress allowed by every NetworkPolicy that selects the evictor Pod, so check all matching policies.
 A NetworkPolicy does not encrypt traffic; use service-mesh mTLS or a TLS proxy when the cluster network is not trusted.
@@ -198,7 +201,7 @@ DRY_RUN=true \
 ./filesystem/bin/pvc-evictor
 ```
 
-`DRY_RUN=true` logs eligible files and retains cache files and directories. After checking the reported files, either remove `DRY_RUN=true` or set it to `false`; `false` is the default.
+`DRY_RUN=true` logs a snapshot of eligible files and retains cache files and directories. After checking the reported files, either remove `DRY_RUN=true` or set it to `false`; `false` is the default.
 
 #### Example 3: Debug a dry run
 
